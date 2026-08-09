@@ -30,16 +30,17 @@ fn impl_hookable() {
     let names = &names[..i];
 
     let impl_generic = quote! { impl<Ret: 'static, #(#args: 'static),*> };
-    let call_original = quote! { original(#(#names),*) };
+
+    // Features are built in source to avoid re-running build.rs on feature
+    // change
+    let feats = match args.len() {
+      ..=14 => quote! {},
+      15..=28 => quote! { #[cfg(feature = "28-args")] },
+      29..=42 => quote! { #[cfg(feature = "42-args")] },
+      _ => unreachable!(),
+    };
 
     for abi in abis.iter().copied() {
-      // Features are built in source to avoid re-running build.rs on feature change
-      let feats = match args.len() {
-        ..=14 => quote! {},
-        15..=28 => quote! { #[cfg(feature = "28-args")] },
-        29..=42 => quote! { #[cfg(feature = "42-args")] },
-        _ => unreachable!(),
-      };
       let feats = match abi {
         "cdecl" | "fastcall" | "stdcall" => quote! {
           #feats
@@ -53,55 +54,122 @@ fn impl_hookable() {
           #feats
           #[cfg(any(docsrs, all(target_arch = "x86", feature = "thiscall-abi")))]
         },
-        _ => feats,
+        _ => feats.clone(),
       };
 
-      for safety in [quote! {}, quote! { unsafe }] {
-        let fn_type = quote! { #safety extern #abi fn(#(#args),*) -> Ret };
-        let call_sig = quote! {
-            #[doc(hidden)]
-            pub #safety fn call(&self, #(#names : #args),*) -> Ret
+      for safe in [false, true] {
+        let safety = if safe {
+          quote! {}
+        } else {
+          quote! { unsafe }
         };
 
-        // Final result of this iteration
-        let res = quote! {
-          #[cfg(feature = "static-detour")]
-          #feats
-          #impl_generic StaticDetour<#fn_type> {
-            #call_sig {
-              unsafe {
-                let original: #fn_type = ::std::mem::transmute(self.trampoline().expect("calling detour trampoline"));
-                #call_original
+        for variadic in [false, true] {
+          if variadic && (abi != "C" || safe) {
+            continue;
+          }
+
+          // Variadic specific components
+          let (vlist_arg, vlist_syntax, feats) = if variadic {
+            (
+              quote! { std::ffi::VaList<'a>, },
+              quote! { ... },
+              quote! {
+                  #feats
+                  #[cfg(feature = "c-variadic")]
+              },
+            )
+          } else {
+            (quote! {}, quote! {}, feats.clone())
+          };
+
+          // Shared components
+          let fn_type = quote! { #safety extern #abi fn(#(#args,)* #vlist_syntax) -> Ret };
+
+          // call_fn implementation
+          let call_fn_impl = {
+            let call_sig = quote! {
+                #[doc(hidden)]
+                pub fn call_fn(&self) -> #fn_type
+            };
+
+            quote! {
+              #[cfg(feature = "static-detour")]
+              #feats
+              #impl_generic StaticDetour<#fn_type> {
+                #call_sig {
+                  unsafe {
+                    ::std::mem::transmute::<&(), #fn_type>(self.trampoline().expect("calling detour trampoline"))
+                  }
+                }
+              }
+
+              #feats
+              #impl_generic GenericDetour<#fn_type> {
+                #call_sig {
+                  unsafe {
+                    ::std::mem::transmute::<&(), #fn_type>(self.trampoline())
+                  }
+                }
               }
             }
+          };
+
+          tokens.push(call_fn_impl);
+
+          // call implementation
+          if !variadic {
+            let call_sig = quote! {
+                #[doc(hidden)]
+                pub #safety fn call(&self, #(#names : #args,)*) -> Ret
+            };
+            let call_original = quote! { original(#(#names,)*) };
+
+            let call_impl = quote! {
+              #[cfg(feature = "static-detour")]
+              #feats
+              #impl_generic StaticDetour<#fn_type> {
+                #call_sig {
+                  unsafe {
+                    let original: #fn_type = ::std::mem::transmute(self.trampoline().expect("calling detour trampoline"));
+                    #call_original
+                  }
+                }
+              }
+
+              #feats
+              #impl_generic GenericDetour<#fn_type> {
+                #call_sig {
+                  unsafe {
+                    let original: #fn_type = ::std::mem::transmute(self.trampoline());
+                    #call_original
+                  }
+                }
+              }
+            };
+
+            tokens.push(call_impl);
           }
 
-          #feats
-          #impl_generic GenericDetour<#fn_type> {
-            #call_sig {
-              unsafe {
-                let original: #fn_type = ::std::mem::transmute(self.trampoline());
-                #call_original
+          // Function trait implementation
+          let fn_impl = quote! {
+            #feats
+            unsafe #impl_generic Function for #fn_type {
+              type Arguments<'a> = (#(#args,)* #vlist_arg);
+              type Output = Ret;
+
+              unsafe fn from_ptr(ptr: *const ()) -> Self {
+                ::std::mem::transmute(ptr)
+              }
+
+              fn to_ptr(&self) -> *const () {
+                *self as *const ()
               }
             }
-          }
+          };
 
-          #feats
-          unsafe #impl_generic Function for #fn_type {
-            type Arguments = (#(#args,)*);
-            type Output = Ret;
-
-            unsafe fn from_ptr(ptr: *const ()) -> Self {
-              ::std::mem::transmute(ptr)
-            }
-
-            fn to_ptr(&self) -> *const () {
-              *self as *const ()
-            }
-          }
-        };
-
-        tokens.push(res);
+          tokens.push(fn_impl);
+        }
       }
     }
   }
