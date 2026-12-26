@@ -1,7 +1,8 @@
 use self::disasm::*;
-use crate::arch::x86::thunk;
+use crate::arch::x86::thunk::{self, Register};
 use crate::error::{Error, Result};
 use crate::pic;
+use crate::util::BITNESS;
 use iced_x86::{Decoder, DecoderOptions, Instruction, OpKind};
 use std::ptr::slice_from_raw_parts;
 use std::{mem, slice};
@@ -43,17 +44,25 @@ struct Builder {
   finished: bool,
   /// The target the trampoline is adapted for.
   target: *const (),
+  /// Type of builder
+  type_: BuilderType,
+}
+
+enum BuilderType {
+  Detour,
+  Hook { hook: *const () },
 }
 
 impl Builder {
   /// Returns a trampoline builder.
-  pub fn new(target: *const (), margin: usize) -> Self {
+  pub fn new(target: *const (), margin: usize, type_: BuilderType) -> Self {
     Builder {
       branch_address: None,
       total_bytes_disassembled: 0,
       finished: false,
       target,
       margin,
+      type_,
     }
   }
 
@@ -67,20 +76,16 @@ impl Builder {
     let mut emitter = pic::CodeEmitter::new();
 
     // 15 = max size of x64 instruction
-    // safety: we don't know the end address of a function so this could be too far
-    // if the function is right at the end of the code section iced_x86 decoder
-    // doesn't have a way to read one byte at a time without creating a slice in
-    // advance and it's invalid to make a slice that's too long we could make a
-    // new Decoder before reading every individual instruction? but it'd still need
-    // to be given a 15 byte slice to handle any valid x64 instruction
+    // safety: we don't know the end address of a function so this could be too
+    // far if the function is right at the end of the code section iced_x86
+    // decoder doesn't have a way to read one byte at a time without creating a
+    // slice in advance and it's invalid to make a slice that's too long we
+    // could make a new Decoder before reading every individual instruction? but
+    // it'd still need to be given a 15 byte slice to handle any valid x64
+    // instruction
     let target: *const u8 = self.target.cast();
     let slice = unsafe { slice::from_raw_parts(std::hint::black_box(target), self.margin + 15) };
-    let decoder = Decoder::with_ip(
-      (mem::size_of::<usize>() * 8) as u32,
-      slice,
-      self.target as u64,
-      DecoderOptions::NONE,
-    );
+    let decoder = Decoder::with_ip(BITNESS, slice, self.target as u64, DecoderOptions::NONE);
     for instruction in decoder {
       if instruction.is_invalid() {
         break;
@@ -115,6 +120,42 @@ impl Builder {
       prolog_size: self.total_bytes_disassembled,
       emitter,
     })
+  }
+
+  fn add_first_inst_jmp(
+    &self,
+    emitter: &pic::CodeEmitter,
+    instruction: &Instruction,
+    processed_thunk: Box<dyn pic::Thunkable>,
+  ) {
+    match self.type_ {
+      BuilderType::Detour => emitter.add_thunk(thunk::jmp(instruction.next_ip() as usize)),
+      BuilderType::Hook => {
+        // align sp
+        emitter.add_thunk(thunk::push_reg(Register::bp));
+        #[cfg(target_arch = "x86_64")]
+        emitter.add_thunk(thunk::x64::mov_reg_extended(Register::sp, Register::bp));
+        #[cfg(target_arch = "x86")]
+        emitter.add_thunk(thunk::x86::mov_reg(Register::sp, Register::bp));
+        #[cfg(target_arch = "x86_64")]
+        emitter.add_thunk(thunk::x64::and_reg_i32_extended(Register::sp, -16));
+        #[cfg(target_arch = "x86")]
+        emitter.add_thunk(thunk::x86::and_reg_i32(Register::sp, -16));
+
+        // actually call hook
+        emitter.add_thunk(thunk::call(self.hook as usize));
+
+        // restore sp
+        #[cfg(target_arch = "x86_64")]
+        emitter.add_thunk(thunk::x64::mov_reg_extended(Register::bp, Register::sp));
+        #[cfg(target_arch = "x86")]
+        emitter.add_thunk(thunk::x86::mov_reg(Register::bp, Register::sp));
+        emitter.add_thunk(thunk::pop_reg(Register::bp));
+
+        // Add original instruction
+        emitter.add_thunk(processed_thunk);
+      },
+    }
   }
 
   /// Returns an instruction after analysing and potentially modifies it.
@@ -166,20 +207,21 @@ impl Builder {
     // These need to be captured by the closure
     let instruction_address = instruction.ip() as isize;
     let instruction_bytes = instruction_bytes.to_vec();
-    let immediate_size = instruction.op_kinds().find_map(|kind| {
-        match kind {
-            OpKind::Immediate8 => Some(1),
-            OpKind::Immediate8_2nd => Some(1),
-            OpKind::Immediate16 => Some(2),
-            OpKind::Immediate32 => Some(4),
-            OpKind::Immediate64 => Some(8),
-            OpKind::Immediate8to16 => Some(1),
-            OpKind::Immediate8to32 => Some(1),
-            OpKind::Immediate8to64 => Some(1),
-            OpKind::Immediate32to64 => Some(4),
-            _ => None,
-        }
-    }).unwrap_or(0);
+    let immediate_size = instruction
+      .op_kinds()
+      .find_map(|kind| match kind {
+        OpKind::Immediate8 => Some(1),
+        OpKind::Immediate8_2nd => Some(1),
+        OpKind::Immediate16 => Some(2),
+        OpKind::Immediate32 => Some(4),
+        OpKind::Immediate64 => Some(8),
+        OpKind::Immediate8to16 => Some(1),
+        OpKind::Immediate8to32 => Some(1),
+        OpKind::Immediate8to64 => Some(1),
+        OpKind::Immediate32to64 => Some(4),
+        _ => None,
+      })
+      .unwrap_or(0);
 
     Ok(Box::new(pic::UnsafeThunk::new(
       move |offset| {
@@ -198,7 +240,7 @@ impl Builder {
 
         // Write the adjusted displacement offset to the operand
         let as_bytes: [u8; 4] = (adjusted_displacement as u32).to_ne_bytes();
-        bytes[index..index+as_bytes.len()].copy_from_slice(&as_bytes);
+        bytes[index..index + as_bytes.len()].copy_from_slice(&as_bytes);
         bytes
       },
       instruction.len(),

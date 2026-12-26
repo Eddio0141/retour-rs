@@ -1,9 +1,6 @@
-use lazy_static::lazy_static;
+use once_cell::sync::Lazy;
 use retour::Result;
-use std::{
-  mem,
-  sync::{Arc, Mutex},
-};
+use std::{mem, sync::Mutex};
 
 type FnAdd = extern "C" fn(i32, i32) -> i32;
 
@@ -12,9 +9,7 @@ extern "C" fn sub_detour(x: i32, y: i32) -> i32 {
   unsafe { std::ptr::read_volatile(&x as *const i32) - y }
 }
 
-lazy_static! {
-  static ref HOOK_COUNTER: Arc<Mutex<usize>> = Arc::new(Mutex::new(0));
-}
+static HOOK_COUNTER: Lazy<Mutex<usize>> = Lazy::new(|| Mutex::new(0));
 
 #[inline(never)]
 extern "C" fn hook_callback() {
@@ -87,7 +82,12 @@ mod raw {
         any(target_arch = "x86", target_arch = "x86_64") => {
           use iced_x86::*;
 
-          let mut decoder = Decoder::with_ip(usize::BITS, count_slice, count as *const () as u64, DecoderOptions::NONE);
+          let mut decoder = Decoder::with_ip(
+            usize::BITS,
+            count_slice,
+            count as *const () as u64,
+            DecoderOptions::NONE,
+          );
 
           let mut inst = Instruction::default();
 
@@ -102,8 +102,8 @@ mod raw {
           assert_eq!(inst.mnemonic(), Mnemonic::Inc);
 
           decoder.ip() as usize
-        }
-        _ => compiler_error!("func_hook test not implemented for this architecture")
+        },
+        _ => compiler_error!("func_hook test not implemented for this architecture"),
       }
     };
 
